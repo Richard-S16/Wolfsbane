@@ -1,0 +1,505 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Wolfsbane — a raycasting maze</title>
+<style>
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;overflow:hidden;background:#070612;
+    font-family:ui-sans-serif,system-ui,Segoe UI,Roboto,sans-serif;color:#e6e2f5}
+  canvas{position:fixed;inset:0;display:block;cursor:crosshair}
+  #hud{position:fixed;inset:0;pointer-events:none;z-index:5}
+  #minimap{position:fixed;right:12px;top:12px;z-index:6;border:1px solid rgba(180,160,255,.25);
+    border-radius:6px;background:rgba(10,8,24,.6);backdrop-filter:blur(4px)}
+  #legend{position:fixed;left:12px;top:12px;z-index:6;background:rgba(10,8,24,.55);
+    backdrop-filter:blur(4px);border:1px solid rgba(180,160,255,.18);border-radius:10px;
+    padding:10px 12px;font-size:12px;line-height:1.5;transition:opacity .8s;opacity:1}
+  #legend.hide{opacity:0}
+  #legend b{color:#b9a8ff}
+  #settings{position:fixed;left:12px;bottom:46px;z-index:7;background:rgba(10,8,24,.55);
+    backdrop-filter:blur(4px);border:1px solid rgba(180,160,255,.18);border-radius:10px;
+    padding:9px 11px;font-size:12px;line-height:1.6;user-select:none}
+  #settings label{opacity:.85;display:block}
+  #settings input[type=range]{accent-color:#b9a8ff;width:140px;vertical-align:middle;margin-left:6px}
+  .pip{display:inline-block;width:9px;height:9px;border-radius:50%;
+    background:#3a2a5a;box-shadow:0 0 6px #000;margin-right:5px;vertical-align:middle}
+  .pip.on{background:#ffcf5a;box-shadow:0 0 8px #ffae00}
+  #toast{position:fixed;left:50%;top:46px;transform:translate(-50%,-20px);z-index:8;
+    background:rgba(10,8,24,.9);border:1px solid rgba(180,160,255,.25);padding:8px 14px;
+    border-radius:10px;font-size:13px;opacity:0;transition:.25s;pointer-events:none;white-space:nowrap}
+  #toast.show{opacity:1;transform:translate(-50%,0)}
+  #overlay{position:fixed;inset:0;z-index:9;display:none;align-items:center;justify-content:center;
+    background:radial-gradient(circle at 50% 40%, rgba(20,10,40,.75), rgba(4,3,12,.94));
+    flex-direction:column;text-align:center;pointer-events:all}
+  #overlay.show{display:flex}
+  #overlay h1{font-size:30px;margin:0 0 8px 0;letter-spacing:.5px}
+  #overlay p{opacity:.8;margin:4px 0;font-size:14px}
+  #overlay button{margin-top:18px;font:inherit;font-size:15px;padding:10px 22px;cursor:pointer;
+    border-radius:11px;border:1px solid #b9a8ff;background:#b9a8ff;color:#070612}
+  #crosshair{position:absolute;left:50%;top:50%;width:14px;height:14px;transform:translate(-50%,-50%);
+    border:1px solid rgba(230,226,245,.35);border-radius:50%}
+  #crosshair::after{content:"";position:absolute;inset:5px;border-radius:50%;background:rgba(230,226,245,.5)}
+  #bottombar{position:fixed;left:0;right:0;bottom:0;z-index:6;display:flex;justify-content:center;
+    gap:18px;padding:8px 12px;font-size:13px;background:linear-gradient(transparent,rgba(4,3,12,.55));
+    pointer-events:none;text-shadow:0 1px 2px #000}
+  #bottombar span{letter-spacing:.4px}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div id="hud"><div id="crosshair"></div></div>
+
+<canvas id="minimap" width="150" height="150"></canvas>
+
+<div id="legend">
+  <b>Wolfsbane</b><br>
+  <b>WASD</b> move · <b>←/→</b> turn · <b>click</b> mouselook<br>
+  Collect every <span style="color:#ffcf5a">⚜</span> orb, then reach the <span style="color:#5af0d0">gate</span>.
+</div>
+
+<div id="bottombar">
+  <span id="orbs">Orbs 0/0</span>
+  <span id="time">0.0s</span>
+  <span id="compass">·</span>
+</div>
+
+<div id="settings">
+  <label>Mouse sens <input id="sens" type="range" min="0.0005" max="0.006" step="0.0002" value="0.0018"></label>
+  <label>Turn speed <input id="tspeed" type="range" min="0.8" max="4.5" step="0.1" value="2.0"></label>
+</div>
+
+<div id="toast"></div>
+
+<div id="overlay">
+  <h1 id="ovTitle">Escaped!</h1>
+  <p id="ovSub">You found the light in 0.0s.</p>
+  <button id="restart">New Maze</button>
+</div>
+
+<script>
+"use strict";
+// ---------- config ----------
+const MAZE_W=17, MAZE_H=17;
+const FOV=Math.PI/3;            // 60°
+const MOVE_SP=3.2;              // cells/sec
+const BOB_AMP=4;                // head-bob vertical amplitude (px)
+let   TURN_SP=2.0;              // rad/sec (slider)
+let   mouseSens=0.0018;         // per mouse pixel (slider)
+const RAYS=Math.min(window.innerWidth, 900);
+const FOG_DIST=9.5;
+const ORB_COUNT=7;
+
+// ---------- canvas ----------
+const cv=document.getElementById('c'), ctx=cv.getContext('2d');
+const mm=document.getElementById('minimap'), mctx=mm.getContext('2d');
+let W=0,H=0,DPR=1,horizonY=0;
+function resize(){
+  DPR=Math.min(window.devicePixelRatio||1,2);
+  W=window.innerWidth; H=window.innerHeight;
+  // render at capped ray count; scale column width
+  cv.style.width=W+'px'; cv.style.height=H+'px';
+  cv.width=W*DPR; cv.height=H*DPR; ctx.setTransform(DPR,0,0,DPR,0,0);
+  horizonY=Math.floor(H/2);
+}
+window.addEventListener('resize',resize); resize();
+
+// helpers
+const clamp=(v,a,b)=>Math.min(b,Math.max(a,v));
+const lerp=(a,b,t)=>a+(b-a)*t;
+const TAU=Math.PI*2;
+function toast(msg){const t=document.getElementById('toast');t.textContent=msg;t.classList.add('show');
+  clearTimeout(toast._t);toast._t=setTimeout(()=>t.classList.remove('show'),1600);}
+
+// ---------- maze ----------
+let maze=null;
+let cellAt=(x,y)=> (x<0||y<0||x>=MAZE_W||y>=MAZE_H)?1:maze[y][x];
+
+function genMaze(){
+  const m=Array.from({length:MAZE_H},()=>new Array(MAZE_W).fill(1));
+  const stack=[[1,1]]; m[1][1]=0;
+  const dirs=[[0,-2],[2,0],[0,2],[-2,0]];
+  while(stack.length){
+    const top=stack[stack.length-1];
+    const cx=top[0], cy=top[1];
+    const order=dirs.slice();
+    for(let i=order.length-1;i>0;i--){const j=(Math.random()*(i+1))|0;[order[i],order[j]]=[order[j],order[i]];}
+    let moved=false;
+    for(const [dx,dy] of order){
+      const nx=cx+dx, ny=cy+dy;
+      if(nx>0&&nx<MAZE_W-1&&ny>0&&ny<MAZE_H-1&&m[ny][nx]===1){
+        m[ny][nx]=0; m[cy+dy/2][cx+dx/2]=0;
+        stack.push([nx,ny]); moved=true; break;
+      }
+    }
+    if(!moved) stack.pop();
+  }
+  return m;
+}
+
+function randomFloorCells(n){
+  const cells=[];
+  while(cells.length<n){
+    const x=1+2*Math.floor(Math.random()*((MAZE_W-1)/2));
+    const y=1+2*Math.floor(Math.random()*((MAZE_H-1)/2));
+    if(maze[y][x]===0 && !(x===1&&y===1) && !(x===MAZE_W-2&&y===MAZE_H-2)
+        && !cells.some(c=>c.x===x&&c.y===y)) cells.push({x,y});
+  }
+  return cells;
+}
+
+// ---------- game state ----------
+let player, orbs, exitCell, zbuf, startTime, elapsed, won, lost;
+function reset(){
+  maze=genMaze();
+  const s=1.5; player={x:1.5,y:1.5,dirX:1,dirY:0,planeX:0,planeY:Math.tan(FOV/2),bob:0,turn:0};
+  const cells=randomFloorCells(ORB_COUNT);
+  orbs=cells.map(c=>({x:c.x+0.5,y:c.y+0.5,got:false,bob:Math.random()*TAU}));
+  exitCell={x:MAZE_W-1.5,y:MAZE_H-1.5};
+  zbuf=new Float64Array(W);
+  startTime=performance.now(); elapsed=0; won=false; lost=false;
+  document.getElementById('overlay').classList.remove('show');
+  updateBar();
+}
+function updateBar(){
+  const got=orbs.filter(o=>o.got).length;
+  document.getElementById('orbs').textContent=`Orbs ${got}/${orbs.length}`;
+}
+
+// ---------- sprite textures (pre-rendered) ----------
+function makeOrb(){
+  const s=48, c=document.createElement('canvas'); c.width=c.height=s;
+  const g=c.getContext('2d');
+  const grd=g.createRadialGradient(s/2,s/2,1,s/2,s/2,s/2);
+  grd.addColorStop(0,'rgba(255,250,220,1)');
+  grd.addColorStop(0.25,'rgba(255,207,90,0.95)');
+  grd.addColorStop(0.6,'rgba(255,150,40,0.55)');
+  grd.addColorStop(1,'rgba(255,120,30,0)');
+  g.fillStyle=grd; g.fillRect(0,0,s,s);
+  // soft cross sparkle
+  g.globalCompositeOperation='lighter';
+  g.strokeStyle='rgba(255,240,200,0.5)'; g.lineWidth=2;
+  g.beginPath();g.moveTo(s/2,4);g.lineTo(s/2,s-4);g.moveTo(4,s/2);g.lineTo(s-4,s/2);g.stroke();
+  return c;
+}
+function makeGate(){
+  const w=48,h=96,c=document.createElement('canvas');c.width=w;c.height=h;
+  const g=c.getContext('2d');
+  const grd=g.createLinearGradient(0,0,0,h);
+  grd.addColorStop(0,'rgba(120,255,210,0)');
+  grd.addColorStop(0.2,'rgba(120,255,210,0.8)');
+  grd.addColorStop(0.5,'rgba(90,240,208,1)');
+  grd.addColorStop(0.8,'rgba(120,255,210,0.8)');
+  grd.addColorStop(1,'rgba(120,255,210,0)');
+  g.fillStyle=grd; g.fillRect(0,0,w,h);
+  // central bright line
+  const cg=g.createLinearGradient(0,0,0,h);
+  cg.addColorStop(0,'rgba(220,255,250,0)');cg.addColorStop(0.5,'rgba(220,255,250,1)');cg.addColorStop(1,'rgba(220,255,250,0)');
+  g.fillStyle=cg; g.fillRect(w/2-2,0,4,h);
+  return c;
+}
+const orbImg=makeOrb(), gateImg=makeGate();
+
+// ---------- audio (chime) ----------
+let actx=null;
+function ensureAudio(){ if(!actx){ try{ actx=new (window.AudioContext||window.webkitAudioContext)(); }catch(e){} } }
+function chime(freq=660,dur=0.25,sweep=880){
+  if(!actx) return;
+  const t=actx.currentTime;
+  const o=actx.createOscillator(),g=actx.createGain();
+  o.type='sine'; o.frequency.setValueAtTime(freq,t);
+  o.frequency.exponentialRampToValueAtTime(sweep,t+dur);
+  g.gain.setValueAtTime(0.0001,t); g.gain.exponentialRampToValueAtTime(0.25,t+0.02);
+  g.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+  o.connect(g).connect(actx.destination); o.start(t); o.stop(t+dur+0.02);
+}
+
+// ---------- input ----------
+const keys={};
+let mouseLookOn=false, mouseDX=0;
+window.addEventListener('keydown', e=>{ keys[e.code]=true; ensureAudio();
+  if(['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.code)) e.preventDefault(); });
+window.addEventListener('keyup', e=>{ keys[e.code]=false; });
+cv.addEventListener('click', ()=>{
+  if(won) return;
+  if(!mouseLookOn){ cv.requestPointerLock?.(); }
+});
+document.addEventListener('pointerlockchange', ()=>{
+  mouseLookOn = (document.pointerLockElement===cv);
+});
+document.addEventListener('mousemove', e=>{
+  if(mouseLookOn) mouseDX += e.movementX;
+});
+
+// ---------- colors ----------
+const WALL_HUE=278, WALL_HUE2=258;
+const fogR=18, fogG=14, fogB=34;
+function wallColor(side, perpDist, cellX, cellY){
+  // base: alternating hue based on cell parity for variety
+  const hue = ((cellX+cellY)&1) ? WALL_HUE : WALL_HUE2;
+  let sat=42, lit = side===0 ? 52 : 38;
+  // fog
+  const f=clamp(perpDist/FOG_DIST,0,1);
+  const r=Math.round(lerp(160*( (1-sat/100)+ (sat/100)*0.7 )*0, fogR, f)); // simplification below
+  // simpler: start from a base rgb, lerp to fog
+  const base=`hsl(${hue}, ${sat}%, ${lit}%)`;
+  // we need rgb; render with overlay fog separately. Do per-column fill+overlay:
+  return base;
+}
+function hexFog(perpDist){
+  // returns fillStyle rgba to overlay on top of a wall column to tint toward fog.
+  const f=clamp(perpDist/FOG_DIST,0,0.85);
+  return `rgba(${fogR},${fogG},${fogB},${f})`;
+}
+
+// ---------- raycast ----------
+function castFrame(timeMs){
+  // sky/floor gradient (with bob)
+  const bobY=Math.round(Math.sin(player.bob)*BOB_AMP);
+  const sky=ctx.createLinearGradient(0,-400+bobY,0,horizonY+bobY);
+  sky.addColorStop(0,'#0a0820');
+  sky.addColorStop(0.7,'#1a0f3a');
+  sky.addColorStop(1,'#2a1a4a');
+  ctx.fillStyle=sky; ctx.fillRect(0,0,W,horizonY+bobY);
+  const flr=ctx.createLinearGradient(0,horizonY+bobY,0,H);
+  flr.addColorStop(0,'#1a2a2a');
+  flr.addColorStop(0.5,'#0c1a1a');
+  flr.addColorStop(1,'#070612');
+  ctx.fillStyle=flr; ctx.fillRect(0,horizonY+bobY,W,horizonY-bobY+ (H-horizonY) );
+
+  const dirX=player.dirX, dirY=player.dirY, planeX=player.planeX, planeY=player.planeY;
+
+  const colW = W / RAYS;
+  for(let r=0; r<RAYS; r++){
+    const cameraX = 2*r/RAYS - 1;
+    const rayX = dirX + planeX*cameraX;
+    const rayY = dirY + planeY*cameraX;
+    let mapX=Math.floor(player.x), mapY=Math.floor(player.y);
+    const deltaX = Math.abs(1/rayX)||1e30;
+    const deltaY = Math.abs(1/rayY)||1e30;
+    let stepX, stepY, sideX, sideY;
+    if(rayX<0){stepX=-1; sideX=(player.x-mapX)*deltaX;} else {stepX=1; sideX=(mapX+1-player.x)*deltaX;}
+    if(rayY<0){stepY=-1; sideY=(player.y-mapY)*deltaY;} else {stepY=1; sideY=(mapY+1-player.y)*deltaY;}
+    let side=0, hit=false, guard=0;
+    while(!hit && guard<64){
+      if(sideX<sideY){ sideX+=deltaX; mapX+=stepX; side=0; }
+      else { sideY+=deltaY; mapY+=stepY; side=1; }
+      if(cellAt(mapX,mapY)>0) hit=true;
+      guard++;
+    }
+    let perpDist;
+    if(side===0) perpDist = sideX - deltaX;
+    else          perpDist = sideY - deltaY;
+    perpDist = Math.max(perpDist, 0.0001);
+
+    const colScreen = Math.round(r*colW);
+    const x = colScreen;
+    zbuf[x]=perpDist;
+
+    const lineH = Math.floor(H/perpDist);
+    let top = Math.floor((H-lineH)/2) + bobY;
+    let bot = top+lineH; if(top<-9999) top=-9999;
+    // handle off-screen
+    const drawTop = Math.max(top, 0);
+    const drawBot = Math.min(bot, H);
+    if(drawTop>=drawBot) continue;
+    // base wall color
+    const hue = ((mapX+mapY)&1) ? WALL_HUE2 : WALL_HUE;
+    const lit = side===0 ? 52 : 36;
+    ctx.fillStyle = `hsl(${hue}, 42%, ${lit}%)`;
+    ctx.fillRect(x, drawTop, Math.ceil(colW), drawBot-drawTop);
+    // distance fog overlay (per column; cheap)
+    const f = clamp(perpDist/FOG_DIST, 0, 0.88);
+    if(f>0){
+      ctx.fillStyle=`rgba(${fogR},${fogG},${fogB},${f})`;
+      ctx.fillRect(x, drawTop, Math.ceil(colW), drawBot-drawTop);
+    }
+  }
+}
+
+// ---------- sprites ----------
+function drawSprite(img, sx, sy, scale, bobAmt=0){
+  const relX=sx-player.x, relY=sy-player.y;
+  const invDet=1/(player.planeX*player.dirY - player.dirX*player.planeY);
+  const tX=invDet*(player.dirY*relX - player.dirX*relY);
+  const tY=invDet*(-player.planeY*relX + player.planeX*relY); // depth
+  if(tY<=0.1) return;
+  const screenX=Math.round(W/2*(1+tX/tY));
+  const spriteH=Math.abs(H/tY)*scale;
+  const spriteW=spriteH*(img.width/img.height);
+  let startY=Math.round(H/2 - spriteH/2 + bobAmt + Math.sin(player.bob)*BOB_AMP);
+  let startX=Math.round(screenX - spriteW/2);
+  // per-column z-test
+  for(let stripe=0; stripe<spriteW; stripe++){
+    const x=startX+stripe;
+    if(x<0||x>=W) continue;
+    if(tY >= zbuf[x]) continue; // occluded by wall
+    if(x<0||x>=W) continue;
+    const srcX=Math.floor((stripe/spriteW)*img.width);
+    const srcW=Math.max(1, Math.floor(img.width/spriteW));
+    const dstW=Math.ceil(spriteW/RAYS)+1;
+    ctx.drawImage(img, srcX,0, srcW, img.height, x, startY, dstW, spriteH);
+  }
+}
+
+function drawSprites(timeMs){
+  // orbs
+  for(const o of orbs){
+    if(o.got) continue;
+    drawSprite(orbImg, o.x, o.y, 0.42, Math.sin(timeMs*0.003+o.bob)*0.06);
+  }
+  // exit gate
+  drawSprite(gateImg, exitCell.x, exitCell.y, 1.0);
+}
+
+// ---------- torch vignette ----------
+function drawTorch(timeMs){
+  const cx=W/2, cy=H/2 - Math.sin(player.bob)*BOB_AMP;
+  const flicker = 0.92 + Math.sin(timeMs*0.018)*0.04 + Math.sin(timeMs*0.007)*0.04;
+  const r = Math.max(W,H)*0.55*flicker;
+  const g=ctx.createRadialGradient(cx,cy,r*0.25, cx,cy,r);
+  g.addColorStop(0,'rgba(0,0,0,0)');
+  g.addColorStop(1,'rgba(6,4,14,0.92)');
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+}
+
+// ---------- minimap ----------
+function drawMinimap(){
+  const ms=mm.width, cell=ms/MAZE_W;
+  mctx.clearRect(0,0,ms,ms);
+  // bg
+  mctx.fillStyle='rgba(8,6,20,0.65)'; mctx.fillRect(0,0,ms,ms);
+  for(let y=0;y<MAZE_H;y++) for(let x=0;x<MAZE_W;x++){
+    if(maze[y][x]===1){ mctx.fillStyle='#3a2a5a'; mctx.fillRect(x*cell,y*cell,cell+0.5,cell+0.5); }
+    else { mctx.fillStyle='rgba(60,50,90,0.25)'; mctx.fillRect(x*cell,y*cell,cell+0.5,cell+0.5); }
+  }
+  // orbs
+  for(const o of orbs){ if(o.got) continue;
+    mctx.fillStyle='#ffcf5a';
+    mctx.beginPath(); mctx.arc(o.x*cell, o.y*cell, cell*0.25, 0, TAU); mctx.fill();
+  }
+  // exit
+  mctx.fillStyle='#5af0d0';
+  mctx.fillRect(exitCell.x*cell-cell*0.3, exitCell.y*cell-cell*0.3, cell*0.6, cell*0.6);
+  // player
+  const px=player.x*cell, py=player.y*cell;
+  mctx.fillStyle='#e6e2f5';
+  mctx.beginPath(); mctx.arc(px,py,cell*0.28,0,TAU); mctx.fill();
+  // facing line
+  mctx.strokeStyle='#b9a8ff'; mctx.lineWidth=2;
+  mctx.beginPath(); mctx.moveTo(px,py); mctx.lineTo(px+player.dirX*cell*1.4, py+player.dirY*cell*1.4); mctx.stroke();
+}
+
+// ---------- compass ----------
+function compass(){
+  const ax=Math.abs(player.dirX), ay=Math.abs(player.dirY);
+  if(ax>ay) return player.dirX>0?'E':'W';
+  return player.dirY>0?'S':'N';
+}
+
+// ---------- update ----------
+function tryMove(nx, ny){
+  const r=0.28;
+  if(cellAt(Math.floor(nx+Math.sign(nx-player.x)*r), Math.floor(player.y))===0) player.x=nx;
+  if(cellAt(Math.floor(player.x), Math.floor(ny+Math.sign(ny-player.y)*r))===0) player.y=ny;
+}
+function update(dt){
+  if(won||lost) return;
+  elapsed=(performance.now()-startTime)/1000;
+  document.getElementById('time').textContent=elapsed.toFixed(1)+'s';
+  document.getElementById('compass').textContent=compass();
+
+  // turn from keyboard arrows
+  let turn=0;
+  if(keys['ArrowLeft']) turn-=1;
+  if(keys['ArrowRight']) turn+=1;
+  // mouse look
+  if(mouseDX!==0){ turn += mouseDX*mouseSens; mouseDX=0; }
+  if(turn!==0){
+    const a=turn*TURN_SP*dt;
+    rotPlayer(a);
+  }
+  // movement
+  let mvX=0,mvY=0;
+  if(keys['KeyW']||keys['ArrowUp'])   { mvX+=player.dirX; mvY+=player.dirY; }
+  if(keys['KeyS']||keys['ArrowDown']) { mvX-=player.dirX; mvY-=player.dirY; }
+  if(keys['KeyD']) { mvX+=-player.dirY; mvY+=player.dirX; } // strafe right
+  if(keys['KeyA']) { mvX+= player.dirY; mvY+=-player.dirX; } // strafe left
+  const len=Math.hypot(mvX,mvY);
+  if(len>0){
+    mvX/=len; mvY/=len;
+    const sp=MOVE_SP*dt;
+    tryMove(player.x+mvX*sp, player.y+mvY*sp);
+    player.bob += dt*Math.hypot(mvX,mvY)*8;
+  } else {
+    player.bob *= 0.86;
+  }
+
+  // orb pickup
+  const allGot=orbs.every(o=>o.got);
+  if(!allGot){
+    for(const o of orbs){
+      if(o.got) continue;
+      const dx=o.x-player.x, dy=o.y-player.y;
+      if(dx*dx+dy*dy < 0.16){
+        o.got=true; chime(660,0.22,990); updateBar();
+        toast(`Orb ${orbs.filter(x=>x.got).length}/${orbs.length}`);
+      }
+    }
+  }
+  // exit
+  if(allGot){
+    const dx=exitCell.x-player.x, dy=exitCell.y-player.y;
+    if(dx*dx+dy*dy<0.25){
+      winGame();
+    }
+  } else {
+    // demonstrate exit prompt
+    const dx=exitCell.x-player.x, dy=exitCell.y-player.y;
+    if(dx*dx+dy*dy<0.25 && !lost){
+      toast("Collect every orb first.");
+    }
+  }
+}
+function rotPlayer(a){
+  const cs=Math.cos(a), sn=Math.sin(a);
+  const ox=player.dirX, oy=player.dirY;
+  player.dirX=ox*cs - oy*sn; player.dirY=ox*sn + oy*cs;
+  const px=player.planeX, py=player.planeY;
+  player.planeX=px*cs - py*sn; player.planeY=px*sn + py*cs;
+}
+function winGame(){
+  if(won) return; won=true;
+  chime(523,0.35,784);
+  setTimeout(()=>chime(659,0.35,988),120);
+  setTimeout(()=>chime(784,0.5,1175),240);
+  document.getElementById('ovTitle').textContent="Escaped! ⚜";
+  document.getElementById('ovSub').textContent=`You found the light in ${elapsed.toFixed(1)}s.`;
+  document.getElementById('overlay').classList.add('show');
+  if(document.pointerLockElement) document.exitPointerLock?.();
+}
+document.getElementById('restart').addEventListener('click',()=>{ reset(); });
+document.getElementById('sens').addEventListener('input', e=>{ mouseSens=parseFloat(e.target.value); });
+document.getElementById('tspeed').addEventListener('input', e=>{ TURN_SP=parseFloat(e.target.value); });
+
+// hide legend after a while
+setTimeout(()=>document.getElementById('legend').classList.add('hide'),6500);
+
+// ---------- main loop ----------
+let last=performance.now();
+function frame(now){
+  const dt=Math.min(0.05,(now-last)/1000); last=now;
+  update(dt);
+  castFrame(now);
+  drawSprites(now);
+  drawTorch(now);
+  drawMinimap();
+  requestAnimationFrame(frame);
+}
+
+reset();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
